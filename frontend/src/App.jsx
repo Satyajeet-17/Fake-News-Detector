@@ -27,7 +27,10 @@ import {
   Eye,
   Server,
   ChevronRight,
-  Info
+  Info,
+  Globe,
+  ExternalLink,
+  HelpCircle
 } from 'lucide-react';
 
 // ============================================================================
@@ -102,9 +105,7 @@ const PRESET_ARTICLES = [
 // ============================================================================
 // LEARNED TF-IDF + SVM/XGBOOST FEATURE WEIGHTS (FROM Model_experiments.py)
 // ============================================================================
-// Positive weights push toward REAL (Class 1), Negative weights push toward FAKE (Class 0)
 const LEARNED_FEATURE_WEIGHTS = {
-  // Top REAL indicators (Class 1)
   reuters: 15.34,
   said: 6.25,
   washington: 2.92,
@@ -130,7 +131,6 @@ const LEARNED_FEATURE_WEIGHTS = {
   government: 0.98,
   announced: 0.96,
   policy: 0.92,
-  // Top FAKE indicators (Class 0)
   via: -7.10,
   read: -4.08,
   video: -3.99,
@@ -160,7 +160,6 @@ const LEARNED_FEATURE_WEIGHTS = {
 
 // ============================================================================
 // BENCHMARK METRICS FROM Model_experiments.py & train_model.py
-// (39,105 cleaned articles -> 31,284 train / 7,821 test, max_features=20000)
 // ============================================================================
 const MODEL_BENCHMARKS = [
   {
@@ -317,6 +316,12 @@ export default function App() {
   const [apiOverrideResult, setApiOverrideResult] = useState(null);
   const [history, setHistory] = useState([]);
 
+  // Live Tavily + Gemini Web Verifier State (news_verifier.py)
+  const [verifyApiUrl, setVerifyApiUrl] = useState('http://localhost:8000/verify-live');
+  const [verifyLoading, setVerifyLoading] = useState(false);
+  const [verifyError, setVerifyError] = useState(null);
+  const [verifyResult, setVerifyResult] = useState(null);
+
   // Dataset Explorer State
   const [searchQuery, setSearchQuery] = useState('');
   const [labelFilter, setLabelFilter] = useState('ALL');
@@ -336,12 +341,10 @@ export default function App() {
       return null;
     }
 
-    // Apply optional Reuters ablation from Model_experiments.py
     const processedText = stripReuters
       ? rawCombined.replace(/reuters/gi, '')
       : rawCombined;
 
-    // Tokenize words
     const tokens = processedText
       .toLowerCase()
       .replace(/[^a-z0-9\s]/g, ' ')
@@ -351,7 +354,6 @@ export default function App() {
     const wordCount = tokens.length;
     const charCount = processedText.length;
 
-    // Stylistic heuristics that correlate with Fake.csv vs True.csv
     const exclamationCount = (processedText.match(/!/g) || []).length;
     const questionCount = (processedText.match(/\?/g) || []).length;
     const allCapsWords = processedText
@@ -359,8 +361,7 @@ export default function App() {
       .filter((w) => w.length >= 4 && w === w.toUpperCase() && /[A-Z]/.test(w))
       .filter((w) => !['REUTERS', 'WASHINGTON', 'NATO', 'POTUS', 'U.S.', 'MONDAY', 'TUESDAY'].includes(w)).length;
 
-    // Score TF-IDF features
-    let rawScore = 0.15; // slight prior toward REAL (54.21% REAL in cleaned dataset)
+    let rawScore = 0.15;
     const matchedFeatures = [];
     const tokenFreq = {};
 
@@ -370,7 +371,6 @@ export default function App() {
 
     Object.entries(tokenFreq).forEach(([token, count]) => {
       if (LEARNED_FEATURE_WEIGHTS[token] !== undefined) {
-        // Sublinear TF scaling approximation
         const tfWeight = (1 + Math.log(count)) / Math.sqrt(Math.max(wordCount, 15));
         const contribution = LEARNED_FEATURE_WEIGHTS[token] * tfWeight * 2.4;
         rawScore += contribution;
@@ -383,23 +383,19 @@ export default function App() {
       }
     });
 
-    // Stylistic adjustments (caps & exclamation marks strongly skew toward Fake.csv)
     const stylePenalty = exclamationCount * 0.65 + allCapsWords * 0.45 + (questionCount > 2 ? 0.4 : 0);
     rawScore -= stylePenalty;
 
-    // Formal journalism structure boost (formal datelines, quotes, length)
     if (/\b(said|officials|ministry|department|spokesman|wednesday|thursday|monday|tuesday|friday)\b/i.test(processedText)) {
       rawScore += 0.55;
     }
 
-    // Sigmoid probability conversion for P(REAL = 1)
     const probReal = 1 / (1 + Math.exp(-rawScore * 1.15));
     const probFake = 1 - probReal;
     const predictedLabel = probReal >= 0.5 ? 'REAL' : 'FAKE';
     const numericClass = predictedLabel === 'REAL' ? 1 : 0;
     const confidence = Math.max(probReal, probFake) * 100;
 
-    // Individual model agreement simulation
     const svmProbReal = 1 / (1 + Math.exp(-(rawScore * 1.25)));
     const rfProbReal = 1 / (1 + Math.exp(-(rawScore * 1.05 + (tokenFreq['reuters'] ? 1.5 : -0.15))));
     const lrProbReal = 1 / (1 + Math.exp(-(rawScore * 0.85)));
@@ -445,7 +441,7 @@ export default function App() {
     };
   }, [titleInput, textInput, stripReuters]);
 
-  // Trigger Live API call if user switches to API mode or clicks Verify
+  // Trigger Live API call for XGBoost /predict
   const handleVerifyAction = async () => {
     if (!analysisResult) return;
 
@@ -485,7 +481,6 @@ export default function App() {
       setApiOverrideResult(null);
     }
 
-    // Push to verification history
     setHistory((prev) => [
       {
         id: Date.now(),
@@ -499,11 +494,41 @@ export default function App() {
     ]);
   };
 
+  // Trigger Live Web Verification via news_verifier.py (POST /verify-live)
+  const handleLiveWebVerify = async () => {
+    if (!titleInput.trim() && !textInput.trim()) return;
+    setVerifyLoading(true);
+    setVerifyError(null);
+    try {
+      const response = await fetch(verifyApiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: titleInput,
+          text: textInput
+        })
+      });
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.detail || `HTTP ${response.status}`);
+      }
+      const data = await response.json();
+      setVerifyResult(data);
+    } catch (err) {
+      setVerifyError(
+        `Failed to reach ${verifyApiUrl} (${err.message}). Make sure uvicorn is running with app.py and news_verifier.py configured.`
+      );
+    } finally {
+      setVerifyLoading(false);
+    }
+  };
+
   // Load a sample article into the verifier
   const loadSampleArticle = (sample) => {
     setTitleInput(sample.title);
     setTextInput(sample.text);
     setApiOverrideResult(null);
+    setVerifyResult(null);
     setActiveTab('detector');
   };
 
@@ -547,16 +572,16 @@ export default function App() {
     [selectedModelId]
   );
 
-  const backendCodeSnippet = `# app.py — FastAPI Backend for final_xgb_model.pkl & final_tfidf.pkl
-from fastapi import FastAPI
+  const backendCodeSnippet = `# app.py — FastAPI Backend for final_xgb_model.pkl, final_tfidf.pkl & news_verifier.py
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import joblib
 import re
+from news_verifier import verify_news
 
-app = FastAPI(title="Fake News Detection API (XGBoost + 20k TF-IDF)")
+app = FastAPI(title="Fake News Detection API (XGBoost + 20k TF-IDF + Tavily/Gemini)")
 
-# Enable CORS so the React Frontend can communicate seamlessly
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -564,40 +589,43 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Load artifacts saved by train_model.py
-xgb_model = joblib.load("models/final_xgb_model.pkl")
-tfidf_vectorizer = joblib.load("models/final_tfidf.pkl")
+model = joblib.load("models/final_xgb_model.pkl")
+tfidf = joblib.load("models/final_tfidf.pkl")
 
 class ArticleRequest(BaseModel):
     title: str = ""
     text: str = ""
     strip_reuters: bool = False
 
+class VerifyRequest(BaseModel):
+    title: str = ""
+    text: str = ""
+
 @app.post("/predict")
-def predict_article(req: ArticleRequest):
-    # Mirror train_model.py: df["content"] = df["title"] + " " + df["text"]
+def predict_news(req: ArticleRequest):
     content = f"{req.title} {req.text}".strip()
-    
-    # Optional Reuters ablation experiment from Model_experiments.py
     if req.strip_reuters:
         content = re.sub(r"reuters", "", content, flags=re.IGNORECASE)
-        
-    X_tfidf = tfidf_vectorizer.transform([content])
-    
-    # Predict class: 0 -> FAKE, 1 -> REAL
-    pred_class = int(xgb_model.predict(X_tfidf)[0])
-    probabilities = xgb_model.predict_proba(X_tfidf)[0]
-    
-    label = "REAL" if pred_class == 1 else "FAKE"
+    X_vec = tfidf.transform([content])
+    pred_num = int(model.predict(X_vec)[0])
+    probabilities = model.predict_proba(X_vec)[0]
+    label = "REAL" if pred_num == 1 else "FAKE"
     confidence = float(max(probabilities) * 100)
-    
     return {
         "prediction": label,
-        "class_id": pred_class,
+        "class_id": pred_num,
         "confidence": round(confidence, 2),
         "prob_fake": round(float(probabilities[0]) * 100, 2),
         "prob_real": round(float(probabilities[1]) * 100, 2)
     }
+
+@app.post("/verify-live")
+def verify_live_news(req: VerifyRequest):
+    try:
+        result = verify_news(req.title, req.text)
+        return result.model_dump() if hasattr(result, "model_dump") else result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 # Run with: uvicorn app:app --reload --port 8000`;
 
@@ -666,7 +694,8 @@ def predict_article(req: ArticleRequest):
           {/* Navigation Tabs */}
           <nav className="flex flex-wrap items-center gap-1.5 bg-slate-900/90 p-1.5 rounded-xl border border-slate-800">
             {[
-              { id: 'detector', label: 'Live News Verifier', icon: Sparkles },
+              { id: 'detector', label: 'Live ML Classifier', icon: Sparkles },
+              { id: 'verifier', label: 'News Verifier', icon: Globe },
               { id: 'dataset', label: 'Dataset & EDA (44.8k)', icon: Database },
               { id: 'benchmarks', label: 'Model Experiments Lab', icon: BarChart3 },
               { id: 'backend', label: 'Connect .pkl Backend', icon: Server }
@@ -695,7 +724,7 @@ def predict_article(req: ArticleRequest):
       {/* Main Content Container */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8">
         {/* ===================================================================
-            TAB 1: LIVE NEWS VERIFIER
+            TAB 1: LIVE ML CLASSIFIER (YOUR ORIGINAL TAB)
         =================================================================== */}
         {activeTab === 'detector' && (
           <div className="space-y-8">
@@ -761,26 +790,38 @@ def predict_article(req: ArticleRequest):
                         Article Content Input
                       </h2>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        Mirrors <code className="text-indigo-300">df[&quot;content&quot;] = df[&quot;title&quot;] + &quot; &quot; + df[&quot;text&quot;]</code> before TF-IDF transformation
+                        Mirrors <code className="text-indigo-300">df["content"] = df["title"] + " " + df["text"]</code> before TF-IDF transformation
                       </p>
                     </div>
-                    <button
-                      onClick={() => {
-                        setTitleInput('');
-                        setTextInput('');
-                        setApiOverrideResult(null);
-                      }}
-                      className="text-xs text-slate-400 hover:text-slate-200 px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-800 transition"
-                    >
-                      Clear Fields
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => {
+                          setActiveTab('verifier');
+                          handleLiveWebVerify();
+                        }}
+                        className="text-xs text-cyan-300 hover:text-white px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-600 border border-cyan-500/30 transition flex items-center gap-1.5"
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        Verify on Web
+                      </button>
+                      <button
+                        onClick={() => {
+                          setTitleInput('');
+                          setTextInput('');
+                          setApiOverrideResult(null);
+                        }}
+                        className="text-xs text-slate-400 hover:text-slate-200 px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-800 transition"
+                      >
+                        Clear Fields
+                      </button>
+                    </div>
                   </div>
 
                   {/* Title Input */}
                   <div className="space-y-4">
                     <div>
                       <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                        Article Headline (<code className="text-indigo-400">df[&quot;title&quot;]</code>)
+                        Article Headline (<code className="text-indigo-400">df["title"]</code>)
                       </label>
                       <input
                         type="text"
@@ -795,7 +836,7 @@ def predict_article(req: ArticleRequest):
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
                         <label className="block text-xs font-medium text-slate-300">
-                          Article Body Text (<code className="text-indigo-400">df[&quot;text&quot;]</code>)
+                          Article Body Text (<code className="text-indigo-400">df["text"]</code>)
                         </label>
                         <span className="text-[11px] text-slate-400 font-mono">
                           {analysisResult ? `${analysisResult.wordCount} words · ${analysisResult.charCount} chars` : '0 words'}
@@ -813,13 +854,12 @@ def predict_article(req: ArticleRequest):
 
                   {/* Experimental Controls Bar (Reuters Ablation + Inference Mode) */}
                   <div className="mt-5 pt-5 border-t border-slate-800/80 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    {/* Reuters Ablation Toggle */}
                     <div className="p-3.5 rounded-xl bg-slate-950/90 border border-slate-800/90 flex items-start justify-between gap-3">
                       <div>
                         <div className="flex items-center gap-1.5">
                           <Sliders className="w-3.5 h-3.5 text-amber-400" />
                           <span className="text-xs font-semibold text-slate-200">
-                            Ablation: Strip &quot;Reuters&quot;
+                            Ablation: Strip "Reuters"
                           </span>
                         </div>
                         <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
@@ -841,7 +881,6 @@ def predict_article(req: ArticleRequest):
                       </button>
                     </div>
 
-                    {/* Engine Selector */}
                     <div className="p-3.5 rounded-xl bg-slate-950/90 border border-slate-800/90 flex flex-col justify-between">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
@@ -882,13 +921,12 @@ def predict_article(req: ArticleRequest):
                         />
                       ) : (
                         <p className="text-[11px] text-slate-400 mt-1">
-                          Uses top learned TF-IDF weights &amp; XGBoost/SVM decision boundary
+                          Uses top learned TF-IDF weights & XGBoost/SVM decision boundary
                         </p>
                       )}
                     </div>
                   </div>
 
-                  {/* API Warning Banner if applicable */}
                   {apiStatus.error && (
                     <div className="mt-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300 flex items-center gap-2">
                       <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
@@ -896,7 +934,6 @@ def predict_article(req: ArticleRequest):
                     </div>
                   )}
 
-                  {/* Primary Action Button */}
                   <div className="mt-5 flex items-center justify-between gap-4">
                     <button
                       type="button"
@@ -912,7 +949,7 @@ def predict_article(req: ArticleRequest):
                       ) : (
                         <>
                           <Zap className="w-4 h-4" />
-                          Run Classification &amp; Log to History
+                          Run Classification & Log to History
                         </>
                       )}
                     </button>
@@ -988,7 +1025,6 @@ def predict_article(req: ArticleRequest):
               <div className="lg:col-span-5 space-y-6">
                 {activeDisplayResult ? (
                   <>
-                    {/* Primary Verdict Card */}
                     <div
                       className={`rounded-2xl p-6 border shadow-2xl transition-all ${
                         activeDisplayResult.predictedLabel === 'REAL'
@@ -1033,7 +1069,6 @@ def predict_article(req: ArticleRequest):
                         </div>
                       </div>
 
-                      {/* Dual Probability Bar */}
                       <div className="mt-6">
                         <div className="flex justify-between text-xs font-medium mb-1.5">
                           <span className="text-rose-400">FAKE (0): {activeDisplayResult.probFake}%</span>
@@ -1051,7 +1086,6 @@ def predict_article(req: ArticleRequest):
                         </div>
                       </div>
 
-                      {/* Stylistic & Structural Signals */}
                       <div className="mt-5 pt-4 border-t border-slate-800/80 grid grid-cols-3 gap-2 text-center">
                         <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800/80">
                           <span className="text-[10px] uppercase text-slate-400 block">Matched Vocab</span>
@@ -1082,7 +1116,6 @@ def predict_article(req: ArticleRequest):
                       </div>
                     </div>
 
-                    {/* Multi-Model Consensus Panel (Mirrors Model_experiments.py) */}
                     <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5">
                       <div className="flex items-center justify-between mb-3">
                         <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-2">
@@ -1118,7 +1151,6 @@ def predict_article(req: ArticleRequest):
                       </div>
                     </div>
 
-                    {/* Active TF-IDF Drivers in Current Article */}
                     <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5">
                       <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 mb-3 flex items-center gap-2">
                         <Activity className="w-4 h-4 text-indigo-400" />
@@ -1139,7 +1171,7 @@ def predict_article(req: ArticleRequest):
                               >
                                 <div className="flex items-center gap-2">
                                   <code className="px-2 py-0.5 rounded bg-slate-900 text-slate-200 font-mono">
-                                    &quot;{feat.token}&quot;
+                                    "{feat.token}"
                                   </code>
                                   <span className="text-[11px] text-slate-500">×{feat.count}</span>
                                 </div>
@@ -1163,7 +1195,6 @@ def predict_article(req: ArticleRequest):
                   </div>
                 )}
 
-                {/* Recent Verification History Log */}
                 {history.length > 0 && (
                   <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5">
                     <div className="flex items-center justify-between mb-3">
@@ -1210,11 +1241,219 @@ def predict_article(req: ArticleRequest):
         )}
 
         {/* ===================================================================
-            TAB 2: DATASET & EDA EXPLORER (Fake.csv & True.csv)
+            TAB 2: NEWS VERIFIER (CONNECTED TO news_verifier.py VIA /verify-live)
+        =================================================================== */}
+        {activeTab === 'verifier' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* Left 6 Cols: Article Query & Tavily/Gemini Controls */}
+            <div className="lg:col-span-6 bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-5 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-800">
+                <div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-2">
+                    <Globe className="w-5 h-5 text-cyan-400" />
+                    Live Internet Fact-Checker (<code className="text-indigo-300">news_verifier.py</code>)
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Runs 4 multi-angle <strong>TavilySearch</strong> queries and evaluates source credibility with <strong>Gemini Structured Output</strong>
+                  </p>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  News Headline to Investigate (<code className="text-indigo-400">title</code>)
+                </label>
+                <input
+                  type="text"
+                  value={titleInput}
+                  onChange={(e) => setTitleInput(e.target.value)}
+                  placeholder="Enter news headline to search across Tavily & Gemini..."
+                  className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Claim / Article Body (<code className="text-indigo-400">body</code>)
+                </label>
+                <textarea
+                  rows={6}
+                  value={textInput}
+                  onChange={(e) => setTextInput(e.target.value)}
+                  placeholder="Paste the claims or article text to verify against live web sources..."
+                  className="w-full px-4 py-3 rounded-xl bg-slate-950 border border-slate-800 text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500 leading-relaxed"
+                />
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-slate-950/90 border border-slate-800/90">
+                <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                  FastAPI Endpoint (<code className="text-indigo-300">app.py → verify_news()</code>)
+                </label>
+                <input
+                  type="text"
+                  value={verifyApiUrl}
+                  onChange={(e) => setVerifyApiUrl(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-cyan-300 focus:outline-none"
+                />
+              </div>
+
+              {verifyError && (
+                <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+                  <span>{verifyError}</span>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={handleLiveWebVerify}
+                disabled={verifyLoading || (!titleInput.trim() && !textInput.trim())}
+                className="w-full py-3 px-5 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 flex items-center justify-center gap-2 transition disabled:opacity-50"
+              >
+                {verifyLoading ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    Searching Tavily & Analyzing with Gemini...
+                  </>
+                ) : (
+                  <>
+                    <Search className="w-4 h-4" />
+                    Verify Claim Across Live Web Sources
+                  </>
+                )}
+              </button>
+            </div>
+
+            {/* Right 6 Cols: Structured NewsVerification Output */}
+            <div className="lg:col-span-6 space-y-5">
+              {!verifyResult && !verifyLoading && (
+                <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-8 text-center space-y-3">
+                  <div className="w-12 h-12 rounded-2xl bg-indigo-500/10 border border-indigo-500/30 flex items-center justify-center mx-auto">
+                    <Globe className="w-6 h-6 text-indigo-400" />
+                  </div>
+                  <h3 className="text-base font-semibold text-white">Ready for Live Web Fact-Checking</h3>
+                  <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+                    Click <strong>Verify Claim Across Live Web Sources</strong> to execute your 4 Tavily search queries and inspect structured <code className="text-indigo-300">NewsVerification</code> source citations.
+                  </p>
+                </div>
+              )}
+
+              {verifyResult && (
+                <>
+                  {/* Verdict & Explanation Card */}
+                  <div
+                    className={`rounded-2xl p-6 border shadow-xl ${
+                      verifyResult.verdict === 'SOURCE_FOUND'
+                        ? 'bg-gradient-to-br from-emerald-950/50 via-slate-900 to-slate-900 border-emerald-500/40'
+                        : verifyResult.verdict === 'LIKELY_FAKE'
+                        ? 'bg-gradient-to-br from-rose-950/50 via-slate-900 to-slate-900 border-rose-500/40'
+                        : 'bg-gradient-to-br from-amber-950/40 via-slate-900 to-slate-900 border-amber-500/40'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-4">
+                      <div>
+                        <span className="text-[11px] font-mono uppercase tracking-widest text-slate-400">
+                          Gemini + Tavily Verification Verdict
+                        </span>
+                        <div className="flex items-center gap-2.5 mt-1">
+                          {verifyResult.verdict === 'SOURCE_FOUND' ? (
+                            <CheckCircle2 className="w-7 h-7 text-emerald-400 shrink-0" />
+                          ) : verifyResult.verdict === 'LIKELY_FAKE' ? (
+                            <ShieldAlert className="w-7 h-7 text-rose-400 shrink-0" />
+                          ) : (
+                            <HelpCircle className="w-7 h-7 text-amber-400 shrink-0" />
+                          )}
+                          <h3
+                            className={`text-2xl font-extrabold tracking-tight ${
+                              verifyResult.verdict === 'SOURCE_FOUND'
+                                ? 'text-emerald-400'
+                                : verifyResult.verdict === 'LIKELY_FAKE'
+                                ? 'text-rose-400'
+                                : 'text-amber-400'
+                            }`}
+                          >
+                            {verifyResult.verdict}
+                          </h3>
+                        </div>
+                      </div>
+
+                      <span className="px-3 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-indigo-300">
+                        Confidence: <strong>{verifyResult.confidence}</strong>
+                      </span>
+                    </div>
+
+                    <p className="mt-4 text-xs sm:text-sm text-slate-200 leading-relaxed bg-slate-950/60 p-4 rounded-xl border border-slate-800/80">
+                      {verifyResult.explanation}
+                    </p>
+                  </div>
+
+                  {/* Source Analysis Cards */}
+                  <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                        Source Analysis ({verifyResult.sources ? verifyResult.sources.length : 0} Evaluated Articles)
+                      </h3>
+                    </div>
+
+                    {!verifyResult.sources || verifyResult.sources.length === 0 ? (
+                      <p className="text-xs text-slate-400 italic">
+                        No structured sources returned for this query.
+                      </p>
+                    ) : (
+                      <div className="space-y-3">
+                        {verifyResult.sources.map((src, idx) => {
+                          const evColor =
+                            src.evidence_type === 'SUPPORTS'
+                              ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                              : src.evidence_type === 'CONTRADICTS'
+                              ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                              : 'bg-slate-800 text-slate-300 border-slate-700';
+
+                          return (
+                            <div
+                              key={idx}
+                              className="p-4 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-xs font-bold text-white">{src.website_name}</span>
+                                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                                    {src.source_category}
+                                  </span>
+                                </div>
+                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${evColor}`}>
+                                  {src.evidence_type}
+                                </span>
+                              </div>
+
+                              <a
+                                href={src.article_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="text-xs font-semibold text-cyan-400 hover:text-cyan-300 flex items-center gap-1.5"
+                              >
+                                <span>{src.article_title}</span>
+                                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                              </a>
+
+                              <p className="text-xs text-slate-400 leading-relaxed">{src.evidence}</p>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ===================================================================
+            TAB 3: DATASET & EDA EXPLORER (Fake.csv & True.csv)
         =================================================================== */}
         {activeTab === 'dataset' && (
           <div className="space-y-8">
-            {/* Top Pipeline Deduplication Funnel Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5">
                 <span className="text-xs text-slate-400 font-medium">1. Raw Combined CSVs</span>
@@ -1229,7 +1468,7 @@ def predict_article(req: ArticleRequest):
                 <span className="text-xs text-slate-400 font-medium">2. Deduplicated Content</span>
                 <p className="text-2xl font-extrabold text-indigo-400 mt-1 font-mono">39,105</p>
                 <p className="mt-2 text-xs text-slate-400">
-                  Removed <strong className="text-slate-200">5,793</strong> duplicate articles via <code className="text-indigo-300">drop_duplicates(subset=&quot;content&quot;)</code>
+                  Removed <strong className="text-slate-200">5,793</strong> duplicate articles via <code className="text-indigo-300">drop_duplicates(subset="content")</code>
                 </p>
               </div>
 
@@ -1255,14 +1494,12 @@ def predict_article(req: ArticleRequest):
               </div>
             </div>
 
-            {/* Subject Distribution & Key EDA Findings */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* Subject Breakdown Chart (7 cols) */}
               <div className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-6">
                 <div className="flex items-center justify-between mb-4">
                   <div>
                     <h3 className="text-base font-semibold text-white">
-                      Subject Column Crosstab (<code className="text-indigo-300">pd.crosstab(df[&quot;subject&quot;], df[&quot;label&quot;])</code>)
+                      Subject Column Crosstab (<code className="text-indigo-300">pd.crosstab(df["subject"], df["label"])</code>)
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
                       Discovered in <code className="text-slate-300">Model_experiments.py</code>: subject names are mutually exclusive between Fake.csv and True.csv, which is why your pipeline trains strictly on <code className="text-indigo-300">title + text</code>!
@@ -1301,14 +1538,13 @@ def predict_article(req: ArticleRequest):
                 </div>
               </div>
 
-              {/* Data Hygiene & Anomaly Audit from Model_experiments.py (5 cols) */}
               <div className="lg:col-span-5 bg-slate-900/80 border border-slate-800 rounded-2xl p-6 flex flex-col justify-between">
                 <div>
                   <h3 className="text-base font-semibold text-white mb-1">
                     Data Hygiene Audit (<code className="text-indigo-300">Model_experiments.py</code>)
                   </h3>
                   <p className="text-xs text-slate-400 mb-4">
-                    Why deduplicating on <code className="text-slate-300">df[&quot;content&quot;]</code> was critical to prevent data leakage between train and test sets:
+                    Why deduplicating on <code className="text-slate-300">df["content"]</code> was critical to prevent data leakage between train and test sets:
                   </p>
 
                   <div className="space-y-3">
@@ -1324,11 +1560,11 @@ def predict_article(req: ArticleRequest):
 
                     <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800">
                       <div className="flex items-center justify-between text-xs font-semibold text-slate-200">
-                        <span>Empty Body Articles (<code className="text-indigo-300">df[&quot;text&quot;].str.strip().eq(&quot;&quot;)</code>)</span>
+                        <span>Empty Body Articles (<code className="text-indigo-300">df["text"].str.strip().eq("")</code>)</span>
                         <span className="font-mono text-rose-400">630 rows in Fake.csv</span>
                       </div>
                       <p className="text-[11px] text-slate-400 mt-1">
-                        Combining <code className="text-slate-300">df[&quot;title&quot;] + &quot; &quot; + df[&quot;text&quot;]</code> ensured zero empty content rows remained.
+                        Combining <code className="text-slate-300">df["title"] + " " + df["text"]</code> ensured zero empty content rows remained.
                       </p>
                     </div>
 
@@ -1338,7 +1574,7 @@ def predict_article(req: ArticleRequest):
                         <span className="font-mono text-indigo-400">5,584 rows</span>
                       </div>
                       <p className="text-[11px] text-slate-400 mt-1">
-                        Many articles in <code className="text-slate-300">Fake.csv</code> were cross-posted in both <code className="text-slate-300">News</code> and <code className="text-slate-300">politics</code>. Deduplicating <code className="text-slate-300">subset=&quot;content&quot;</code> eliminated train/test leakage.
+                        Many articles in <code className="text-slate-300">Fake.csv</code> were cross-posted in both <code className="text-slate-300">News</code> and <code className="text-slate-300">politics</code>. Deduplicating <code className="text-slate-300">subset="content"</code> eliminated train/test leakage.
                       </p>
                     </div>
                   </div>
@@ -1350,7 +1586,6 @@ def predict_article(req: ArticleRequest):
               </div>
             </div>
 
-            {/* Interactive Dataset Sample Browser */}
             <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-6">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
                 <div>
@@ -1424,7 +1659,7 @@ def predict_article(req: ArticleRequest):
                         onClick={() => loadSampleArticle(row)}
                         className="shrink-0 px-3.5 py-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 text-xs font-semibold flex items-center gap-1.5 transition self-start md:self-center"
                       >
-                        <span>Load in Verifier</span>
+                        <span>Load in Classifier</span>
                         <ArrowRight className="w-3.5 h-3.5" />
                       </button>
                     </div>
@@ -1436,19 +1671,17 @@ def predict_article(req: ArticleRequest):
         )}
 
         {/* ===================================================================
-            TAB 3: MODEL BENCHMARKS & EXPERIMENTS LAB
+            TAB 4: MODEL BENCHMARKS & EXPERIMENTS LAB
         =================================================================== */}
         {activeTab === 'benchmarks' && (
           <div className="space-y-8">
-            {/* Model Comparison Table & Confusion Matrix Inspector */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              {/* Left 7 Cols: All Models Evaluated in Model_experiments.py */}
               <div className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-6">
                 <h3 className="text-base font-semibold text-white mb-1">
                   Classifier Benchmark Comparison (7,821 Test Articles)
                 </h3>
                 <p className="text-xs text-slate-400 mb-5">
-                  Click any model row below to inspect its exact Confusion Matrix and hyperparameters from <code className="text-indigo-300">Model_experiments.py</code> &amp; <code className="text-indigo-300">train_model.py</code>.
+                  Click any model row below to inspect its exact Confusion Matrix and hyperparameters from <code className="text-indigo-300">Model_experiments.py</code> & <code className="text-indigo-300">train_model.py</code>.
                 </p>
 
                 <div className="space-y-3">
@@ -1481,7 +1714,6 @@ def predict_article(req: ArticleRequest):
                           </div>
                         </div>
 
-                        {/* Accuracy Progress Bar */}
                         <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
                           <div
                             style={{ width: `${((m.accuracy - 90) / 10) * 100}%` }}
@@ -1500,7 +1732,6 @@ def predict_article(req: ArticleRequest):
                 </div>
               </div>
 
-              {/* Right 5 Cols: Selected Model Confusion Matrix & Details */}
               <div className="lg:col-span-5 bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-5">
                 <div>
                   <span className="text-[11px] font-mono uppercase text-indigo-400">
@@ -1516,7 +1747,6 @@ def predict_article(req: ArticleRequest):
                   {selectedBenchmark.hyperparams}
                 </div>
 
-                {/* 2x2 Confusion Matrix Visualization */}
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-xs font-semibold text-slate-300">
@@ -1569,7 +1799,6 @@ def predict_article(req: ArticleRequest):
                   </div>
                 </div>
 
-                {/* Precision / Recall Breakdown */}
                 <div className="grid grid-cols-2 gap-3 pt-2">
                   <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs">
                     <span className="text-rose-400 font-bold block mb-1">Class 0: FAKE Metrics</span>
@@ -1597,15 +1826,13 @@ def predict_article(req: ArticleRequest):
               </div>
             </div>
 
-            {/* Ablation Studies & Top Learned TF-IDF Weights */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* Ablation Experiments from Model_experiments.py (5 cols) */}
               <div className="lg:col-span-5 bg-slate-900/80 border border-slate-800 rounded-2xl p-6">
                 <h3 className="text-base font-semibold text-white mb-1">
-                  Ablation &amp; Modality Experiments
+                  Ablation & Modality Experiments
                 </h3>
                 <p className="text-xs text-slate-400 mb-4">
-                  Experiments conducted in <code className="text-indigo-300">Model_experiments.py</code> to verify whether the model relies solely on &quot;Reuters&quot; or headlines:
+                  Experiments conducted in <code className="text-indigo-300">Model_experiments.py</code> to verify whether the model relies solely on "Reuters" or headlines:
                 </p>
                 <div className="space-y-3">
                   {ABLATION_EXPERIMENTS.map((exp) => (
@@ -1625,7 +1852,6 @@ def predict_article(req: ArticleRequest):
                 </div>
               </div>
 
-              {/* Top Learned TF-IDF Feature Coefficients (7 cols) */}
               <div className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-6">
                 <h3 className="text-base font-semibold text-white mb-1">
                   Top Learned TF-IDF Feature Coefficients (<code className="text-indigo-300">svm_model.coef_[0]</code>)
@@ -1635,7 +1861,6 @@ def predict_article(req: ArticleRequest):
                 </p>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
-                  {/* Top REAL Features */}
                   <div>
                     <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-400 mb-3 flex items-center justify-between">
                       <span>Pushing Toward REAL (+1)</span>
@@ -1665,7 +1890,6 @@ def predict_article(req: ArticleRequest):
                     </div>
                   </div>
 
-                  {/* Top FAKE Features */}
                   <div>
                     <h4 className="text-xs font-bold uppercase tracking-wider text-rose-400 mb-3 flex items-center justify-between">
                       <span>Pushing Toward FAKE (0)</span>
@@ -1701,7 +1925,7 @@ def predict_article(req: ArticleRequest):
         )}
 
         {/* ===================================================================
-            TAB 4: BACKEND INTEGRATION HUB (.pkl Models)
+            TAB 5: BACKEND INTEGRATION HUB (.pkl Models + news_verifier.py)
         =================================================================== */}
         {activeTab === 'backend' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -1710,29 +1934,28 @@ def predict_article(req: ArticleRequest):
                 <div className="flex items-center gap-2.5">
                   <Terminal className="w-5 h-5 text-indigo-400" />
                   <h3 className="text-base font-bold text-white">
-                    Connect Your Saved <code className="text-indigo-300">.pkl</code> Artifacts
+                    Connect Your <code className="text-indigo-300">.pkl</code> & <code className="text-indigo-300">news_verifier.py</code>
                   </h3>
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  Your <code className="text-indigo-300">train_model.py</code> script exports two serialized artifacts via <code className="text-indigo-300">joblib.dump()</code>:
+                  Your FastAPI backend exposes both your serialized XGBoost classifier and your live Tavily + Gemini fact-checker:
                 </p>
                 <ul className="space-y-2 text-xs font-mono">
                   <li className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-emerald-400">
-                    1. models/final_xgb_model.pkl
+                    1. models/final_xgb_model.pkl + models/final_tfidf.pkl
                   </li>
                   <li className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-cyan-400">
-                    2. models/final_tfidf.pkl
+                    2. news_verifier.py (POST /verify-live)
                   </li>
                 </ul>
                 <div className="space-y-2 pt-2 text-xs text-slate-400">
                   <p className="font-semibold text-slate-200">Quick Start Commands:</p>
                   <pre className="p-3 rounded-xl bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto">
-{`pip install fastapi uvicorn joblib xgboost scikit-learn
-python train_model.py
+{`pip install fastapi uvicorn joblib xgboost scikit-learn langchain-google-genai langchain-tavily python-dotenv
 uvicorn app:app --reload --port 8000`}
                   </pre>
                   <p className="leading-relaxed pt-1">
-                    Once running, switch the <strong>Inference Engine</strong> toggle in the <strong>Live News Verifier</strong> tab from <em>Browser TF-IDF</em> to <em>Local .pkl API</em> to query your Python model directly!
+                    Once running, use the <strong>News Verifier</strong> tab to run live Tavily + Gemini source verification or switch <strong>Live ML Classifier</strong> to <em>Local .pkl API</em>.
                   </p>
                 </div>
               </div>
